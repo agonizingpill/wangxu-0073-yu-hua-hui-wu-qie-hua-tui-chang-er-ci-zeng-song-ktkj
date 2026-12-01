@@ -2,7 +2,7 @@
 from pydantic import BaseModel, Field
 from core.errors import DomainError
 from core.jobs import enqueue
-from domain import flower_inventory as flowers, recipient_promises, weibull_appearance
+from domain import curves, flower_inventory as flowers, recipient_promises, weibull_appearance
 
 
 class OfferInput(BaseModel):
@@ -30,16 +30,17 @@ def subset(conn, code):
 
 
 def propose(conn, data):
-    flowers.lot(conn, data.lot)
+    source = flowers.lot(conn, data.lot)
     promise = recipient_promises.load(conn, data.promise)
     bundles = conn.execute("SELECT * FROM flower_bundles WHERE code=ANY(%s)", (data.bundles,)).fetchall()
     if len(bundles) != len(data.bundles) or any(b["lot"] != data.lot or not b["displayable"] for b in bundles):
         raise DomainError(409, "Choose a unique subset of inspected, displayable bundles from this source lot")
     if any(b["assessed_at"] > promise["pickup_at"] for b in bundles) or sum(b["stems"] for b in bundles) > promise["stem_limit"]:
         raise DomainError(409, "Chosen bundles must be checked before pickup and fit the space's stem limit")
+    curve = curves.current_or_bootstrap(conn, source["variety"], source["keeping"])
     row = conn.execute(
-        "INSERT INTO donation_offers(code,lot,promise) VALUES (%s,%s,%s) RETURNING *",
-        (data.code, data.lot, data.promise),
+        "INSERT INTO donation_offers(code,lot,promise,curve_version) VALUES (%s,%s,%s,%s) RETURNING *",
+        (data.code, data.lot, data.promise, curve["version"]),
     ).fetchone()
     for bundle in data.bundles:
         conn.execute("INSERT INTO offered_bundles(offer,bundle) VALUES (%s,%s)", (data.code,bundle))
@@ -53,15 +54,13 @@ def estimate(conn, code):
     earliest = min(b["assessed_at"] for b in subset(conn, code))
     start = (earliest-source["cleared_at"]).total_seconds()/3600
     end = (commitment["display_until"]-source["cleared_at"]).total_seconds()/3600
-    rows = conn.execute(
-        "SELECT ref,duration_hours,lost_display FROM appearance_trials WHERE variety=%s AND keeping=%s ORDER BY ref",
-        (source["variety"],source["keeping"]),
-    ).fetchall()
-    shape, scale, probability, censored, digest = weibull_appearance.remaining(rows,start,end)
+    curve = curves.pinned(conn, source["variety"], source["keeping"], chosen["curve_version"])
+    probability = weibull_appearance.chance(curve["shape"], curve["scale_hours"], start, end)
     model = conn.execute(
-        "INSERT INTO residual_display(offer,shape,scale_hours,probability,censored_count,trial_count,training_digest) "
-        "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-        (code,shape,scale,probability,censored,len(rows),digest),
+        "INSERT INTO residual_display(offer,shape,scale_hours,probability,censored_count,trial_count,"
+        "training_digest,curve_version) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+        (code, curve["shape"], curve["scale_hours"], probability, curve["censored_count"],
+         curve["trial_count"], curve["training_digest"], curve["version"]),
     ).fetchone()
     conn.execute("UPDATE donation_offers SET phase='scored' WHERE code=%s", (code,))
     return model

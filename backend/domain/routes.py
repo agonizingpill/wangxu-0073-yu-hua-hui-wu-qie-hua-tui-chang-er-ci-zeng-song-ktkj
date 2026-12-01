@@ -1,8 +1,8 @@
 """Meeting de-rigging, recipient commitments and actual flower pickup."""
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Response, status
 from core.access import allow
 from core.db import transaction
-from domain import collection_desk, donation_selection, flower_inventory as flowers, recipient_promises
+from domain import collection_desk, donation_selection, flower_inventory as flowers, recipient_promises, sample_corrections
 
 router = APIRouter(tags=["Retired flowers and secondary giving"])
 
@@ -66,3 +66,27 @@ def pickup(code: flowers.Code, data: collection_desk.PickupInput,user=Depends(al
     with transaction() as conn:
         row = donation_selection.proposal(conn,code,write=True,phase="reserved")
         return collection_desk.handoff(conn,row,data,user["username"])
+
+
+@router.post("/corrections")
+def correct(data: sample_corrections.CorrectionInput, response: Response, user=Depends(allow("admin"))):
+    with transaction() as conn:
+        payload, created = sample_corrections.apply(conn,data,user["username"])
+        response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        return payload
+
+
+@router.get("/corrections/{code}")
+def correction(code: flowers.Code, _user=Depends(allow())):
+    with transaction() as conn:
+        return sample_corrections.load(conn,code)
+
+
+@router.get("/curves")
+def curve_catalog(_user=Depends(allow())):
+    with transaction() as conn:
+        groups = conn.execute("SELECT * FROM curve_groups ORDER BY variety,keeping").fetchall()
+        versions = conn.execute(
+            "SELECT * FROM appearance_curves ORDER BY variety,keeping,version"
+        ).fetchall()
+        return {"groups": groups, "curves": versions}

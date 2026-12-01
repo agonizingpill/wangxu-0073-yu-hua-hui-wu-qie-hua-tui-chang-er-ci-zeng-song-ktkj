@@ -8,7 +8,7 @@ from scipy.optimize import minimize
 from core.errors import DomainError
 
 
-def remaining(rows, assessed_hours, display_hours):
+def fit(rows):
     time = np.array([r["duration_hours"] for r in rows])
     failures = np.array([r["lost_display"] for r in rows])
     censored = len(rows)-int(failures.sum())
@@ -26,7 +26,15 @@ def remaining(rows, assessed_hours, display_hours):
     if not result.success:
         raise DomainError(409, "Appearance observations do not support a stable lifetime fit")
     shape, scale = map(float, np.exp(result.x))
-    difference = (display_hours/scale)**shape - (assessed_hours/scale)**shape
-    chance = math.exp(-difference)
     digest = sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return shape, scale, chance, censored, digest
+    return shape, scale, censored, digest
+
+
+def chance(shape, scale, assessed_hours, display_hours):
+    difference = (display_hours/scale)**shape - (assessed_hours/scale)**shape
+    return math.exp(-difference)
+
+
+def remaining(rows, assessed_hours, display_hours):
+    shape, scale, censored, digest = fit(rows)
+    return shape, scale, chance(shape, scale, assessed_hours, display_hours), censored, digest
